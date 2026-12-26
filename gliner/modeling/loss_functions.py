@@ -11,7 +11,7 @@ def span_dice_loss(
     gamma: float = 1.0,
     reduction: str = "none",
     ignore_index: int = -100,
-    eps: float = 1e-6,
+    eps: float = 1.0,
 ) -> torch.Tensor:
     """Per-element self-adjusting Dice loss for span-level NER.
 
@@ -22,23 +22,28 @@ def span_dice_loss(
     and is immune to O-label domination because false negatives and false positives
     are balanced in the denominator regardless of class prevalence.
 
-    The self-adjusting modulator (1-p)^gamma down-weights easy-to-classify
-    negative spans (high confidence, low p), focusing gradient on hard positives.
+    The self-adjusting modulator (1-p_t)^gamma down-weights elements that are
+    already classified well, focusing gradient on the hard ones.
 
     Loss per element:
-        adjusted_p = (1 - sigmoid(input))^gamma * sigmoid(input)
-        DSC_adj    = (2 * adjusted_p * y + eps) / (adjusted_p + y + eps)
-        loss       = 1 - DSC_adj
+        p    = sigmoid(input)
+        p_t  = p if y == 1 else 1 - p
+        DSC  = (2 * p * y + eps) / (p + y + eps)
+        loss = (1 - p_t)^gamma * (1 - DSC)
+
+    The modulator multiplies the loss, not p inside DSC: (1-p)^gamma * p is not
+    monotonic, so the loss of a positive would be lowest at p = 1 / (1 + gamma).
 
     Args:
         inputs: Predicted logits of arbitrary shape.
         targets: Ground truth binary labels, same shape as inputs.
             Values in {0, 1} or ignore_index.
-        gamma: Self-adjustment exponent. Higher values focus more on hard negatives.
+        gamma: Self-adjustment exponent. Higher values focus more on hard elements.
             Defaults to 1.0. Set to 0.0 to recover standard soft Dice.
         reduction: 'none', 'mean', or 'sum'. Defaults to 'none'.
         ignore_index: Target values to mask out from the loss. Defaults to -100.
-        eps: Numerical stability epsilon. Defaults to 1e-6.
+        eps: Smoothing term. With a value close to 0, DSC is 0 for a negative
+            whatever its p is. Defaults to 1.0.
 
     Returns:
         Loss tensor. Shape depends on reduction.
@@ -48,12 +53,11 @@ def span_dice_loss(
     p = torch.sigmoid(inputs)
     y = targets.clamp(min=0.0)
 
-    adjusted_p = (1.0 - p).pow(gamma) * p
+    # 1 - p_t, the distance to the target
+    error = p + y - 2.0 * p * y
 
-    numerator = 2.0 * adjusted_p * y
-    denominator = adjusted_p + y
-
-    per_element = 1.0 - (numerator + eps) / (denominator + eps)
+    # 1 - DSC simplifies to error / (p + y + eps)
+    per_element = error.pow(gamma + 1.0) / (p + y + eps)
     per_element = per_element * valid_mask.float()
 
     if reduction == "none":
